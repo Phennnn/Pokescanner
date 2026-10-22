@@ -34,6 +34,8 @@ class Identification:
     alternatives: List[dict] = field(default_factory=list)
     card_text: str = ""                  # what OCR read, when it was used
     card_found: bool = False
+    card_number: Optional[str] = None    # "4" of "4/102", for price lookup
+    printed_total: Optional[str] = None  # "102" of "4/102"
     elapsed_ms: float = 0.0
 
     @property
@@ -54,6 +56,8 @@ class Identification:
             "alternatives": self.alternatives,
             "card_text": self.card_text,
             "card_found": self.card_found,
+            "card_number": self.card_number,
+            "printed_total": self.printed_total,
             "elapsed_ms": round(self.elapsed_ms),
         }
 
@@ -81,9 +85,12 @@ def identify(image, classifier=None, mode: str = "auto",
     if mode in ("auto", "card") and cards.OCR.available:
         reading = cards.read_card(image)
         if reading.label and reading.score >= CARD_TRUST:
+            number = cards.read_number(image, reading)
             return _from_label(
                 reading.label, reading.score, "card",
                 card_text=reading.raw_text, card_found=reading.card_found,
+                card_number=number[0] if number else None,
+                printed_total=number[1] if number else None,
                 elapsed_ms=(time.perf_counter() - started) * 1000)
 
     if mode == "card":

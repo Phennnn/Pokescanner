@@ -16,7 +16,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pokescanner import cards, dex, identify
+from pokescanner import cards, dex, identify, prices
 from pokescanner.inference import PokemonClassifier
 
 TOP_K = 4
@@ -91,6 +91,8 @@ def predict():
         "source": ident.source,
         "card_text": ident.card_text,
         "card_found": ident.card_found,
+        "card_number": ident.card_number,
+        "printed_total": ident.printed_total,
         "elapsed_ms": round(ident.elapsed_ms),
     }
 
@@ -101,6 +103,15 @@ def predict():
                                + base64.b64encode(buf.getvalue()).decode())
 
     return jsonify(body)
+
+
+@app.route("/price", methods=["POST"])
+def price():
+    # Separate from /predict on purpose: the price API is slow and sometimes
+    # down, and a scan result should never wait on it.
+    payload = request.get_json(silent=True) or {}
+    return jsonify(prices.lookup(str(payload.get("label") or ""),
+                                 payload.get("number"), payload.get("total")))
 
 
 @app.route("/team/analyse", methods=["POST"])
@@ -383,6 +394,18 @@ HTML = r"""<!DOCTYPE html>
     color: var(--phosphor2);
     text-shadow: 0 0 6px var(--phosphor2);
   }
+
+  .price-row {
+    border-top: 1px solid #0a3a0a;
+    padding-top: 5px;
+    font-family: 'VT323', monospace;
+    font-size: 13px;
+    color: #2a7a2a;
+    line-height: 1.25;
+  }
+  .price-row:empty { display: none; }
+  .price-row .price { color: var(--amber); text-shadow: 0 0 6px var(--amber); }
+  .price-row .price-note { font-size: 11px; color: #1a5a1a; }
 
   .matchup-row {
     display: flex;
@@ -886,6 +909,8 @@ HTML = r"""<!DOCTYPE html>
 
         <div class="matchup-row" id="matchupRow"></div>
 
+        <div class="price-row" id="priceRow"></div>
+
         <div class="others-row" id="othersRow"></div>
       </div>
 
@@ -929,7 +954,13 @@ let scanning = false;
 // ── Webcam ──
 async function initCam() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { width:640, height:480, facingMode:'user' } });
+    // Ask for the most pixels the camera has. The collector number that pins a
+    // card's price is ~1.5% of card height: read 64% of the time at 1080p held
+    // close, 16% at 720p, and almost never at the old 640x480. 'environment'
+    // picks a phone's rear camera; laptops fall back to the only one they have.
+    const stream = await navigator.mediaDevices.getUserMedia({ video: {
+      width: { ideal: 1920 }, height: { ideal: 1080 },
+      facingMode: { ideal: 'environment' } } });
     document.getElementById('webcam').srcObject = stream;
   } catch(e) { console.error('Cam error:', e); }
 }
@@ -973,6 +1004,9 @@ async function classify(b64) {
     if (data.predictions && data.predictions.length) {
       showResult(data.predictions, data.confident, data.elapsed_ms,
                  data.source, data.card_text);
+      if (data.source === 'card') {
+        showPrice(data.predictions[0].name, data.card_number, data.printed_total);
+      }
     }
   } catch (e) {
     notify('SCAN ERROR');
@@ -1052,6 +1086,9 @@ function showResult(preds, confident, elapsedMs, source, cardText) {
   } else {
     src.textContent = '';
   }
+
+  priceToken++;
+  document.getElementById('priceRow').replaceChildren();
 
   const lc = document.getElementById('lowConf');
   if (confident === false) {
@@ -1137,6 +1174,66 @@ function showResult(preds, confident, elapsedMs, source, cardText) {
   others.innerHTML = preds.slice(1).map(p2 =>
     `<div class="other-item"><span>${p2.name.replace(/-/g,' ').toUpperCase()}</span><span>${p2.confidence}%</span></div>`
   ).join('');
+}
+
+// ── Market price (cards only) ──
+// Card details come from a third-party API, so every value goes in through
+// textContent rather than innerHTML.
+function priceLine(text, cls) {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = text;
+  return div;
+}
+
+let priceToken = 0;      // a slow reply for an old scan must not overwrite a new one
+
+async function showPrice(label, number, total) {
+  const token = ++priceToken;
+  const row = document.getElementById('priceRow');
+  row.replaceChildren();
+  if (!number || !total) {
+    row.append(priceLine("PRICE: COULDN'T READ THE CARD NUMBER", ''),
+               priceLine('Hold the card closer so its bottom edge is sharp', 'price-note'));
+    return;
+  }
+  row.append(priceLine('PRICE: LOOKING UP ' + number + '/' + total + '...', ''));
+  let res;
+  try {
+    const r = await fetch('/price', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: label, number: number, total: total })
+    });
+    res = await r.json();
+  } catch (e) {
+    res = { ok: false, error: 'unavailable' };
+  }
+  if (token !== priceToken) return;
+  row.replaceChildren();
+  if (!res.ok) {
+    row.append(priceLine('PRICE SERVICE BUSY - SCAN AGAIN TO RETRY', ''));
+    return;
+  }
+  if (!res.cards.length) {
+    row.append(priceLine('NO PRINTING FOUND FOR ' + number + '/' + total, ''));
+    return;
+  }
+  const c = res.cards[0];
+  row.append(priceLine(c.set + ' (' + c.year + ') ' + c.number + (c.rarity ? ' - ' + c.rarity : ''), ''));
+  const usd = Object.entries(c.usd || {});
+  if (usd.length) {
+    usd.slice(0, 3).forEach(([variant, value]) => {
+      const name = variant.replace(/([A-Z])/g, ' $1').trim().toUpperCase();
+      row.append(priceLine(name + '  $' + Number(value).toFixed(2), 'price'));
+    });
+  } else if (c.eur_trend) {
+    row.append(priceLine('CARDMARKET TREND  EUR ' + Number(c.eur_trend).toFixed(2), 'price'));
+  } else {
+    row.append(priceLine('NO RECENT SALES PRICE', ''));
+  }
+  row.append(priceLine('Market price for a raw near-mint copy. Condition and grading change it a lot.'
+                       + (c.updated ? ' Updated ' + c.updated + '.' : ''), 'price-note'));
 }
 
 // ── Type matchups ──

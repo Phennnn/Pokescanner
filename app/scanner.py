@@ -235,8 +235,9 @@ def main() -> int:
     if not cap.isOpened():
         print("Could not open the webcam. Is another app using it?")
         return 1
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    # highest common resolution; the driver falls back to what it supports
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
     print("Ready. Aim inside the brackets and press SPACE.\n")
 
     result = None

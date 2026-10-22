@@ -64,12 +64,18 @@ Measured on 30 real cards from `api.pokemontcg.io`, each one turned into
 something a webcam would see (perspective tilt, cluttered desk behind it, foil
 glare, uneven light, blur, sensor noise, JPEG):
 
-| path | top-1 | time |
-|---|---|---|
-| **card OCR** | **86.7%** | 1.8s |
-| the classifier | 3.3% | 1.1s |
+| path | top-1 at 800x600 | top-1 at 720p | time |
+|---|---|---|---|
+| **card OCR** | **86.7%** | **96.7%** | 0.6s |
+| the classifier | 3.3% | | 1.1s |
 
-Reproduce with `python tools/benchmark_cards.py --n 30`.
+Reproduce with `python tools/benchmark_cards.py --n 30` (add `--frame 1280x720`).
+
+Card reading got about 4x faster (2.5s to 0.6s per card) once it became clear
+why it was slow. RapidOCR's detector scales an image's short side up to 736px,
+which turns the thin name strip this reader crops into a ~4400x736 image. That
+also ran out of memory on a busy machine. Capping the long side instead costs
+nothing in accuracy.
 
 The classifier is not merely worse on cards, it is confidently wrong, which is
 why the scan reads the text first and only falls back to the model when there
@@ -101,6 +107,35 @@ fell through to the classifier.
 
 OCR is optional. With no engine installed everything still runs, it just always
 uses the classifier.
+
+### Prices
+
+A scanned card shows its market price, from the TCGplayer and Cardmarket data
+that `api.pokemontcg.io` carries alongside each card.
+
+The species name alone cannot be priced: there are 109 Charizard cards, from a
+modern common at ten cents to a 1999 Base Set holo near a thousand dollars. The
+printed collector number ("4/102") is what pins the exact printing, so the
+scanner also reads the bottom edge of the card. When that number is read, the
+lookup returned the exact printing 16 times out of 16, never a wrong one.
+
+Reading that number is the hard part. It is about 1.5% of the card's height:
+
+| scan | collector number read |
+|---|---|
+| clean scan, or a phone photo | 80% |
+| 1080p webcam, card held close | 64% |
+| 720p webcam, card held close | 16% |
+
+Reproduce with `python tools/benchmark_cards.py --numbers --frame 1920x1080 --fill 0.8,0.95`.
+
+So the Pokedex now asks the camera for 1080p (it used to ask for 640x480,
+where this would almost never work). When the number is unreadable it says so
+and asks for the card to be held closer, rather than guessing. Prices are for a
+raw near-mint copy, listed per print variant because 1st Edition and Unlimited
+can differ threefold and the scanner cannot yet tell them apart. The price API
+returns transient 502s on roughly one lookup in four; failures are retried,
+never cached, and a rescan tries again.
 
 
 ---
@@ -280,7 +315,9 @@ and small sprites having their alpha bounding box silently rejected.
 - [x] Card OCR, so cards are read rather than guessed at
 - [x] More images per class from PokeAPI
 - [ ] Train ConvNeXt-Tiny with background augmentation and compare
-- [ ] Look up set, rarity and market price once a card is identified
+- [x] Market price for scanned cards
+- [ ] Tell 1st Edition from Unlimited (the stamp left of the artwork)
+- [ ] Match card artwork when the number is unreadable
 - [ ] Deploy to HuggingFace Spaces
 - [ ] Gen 8/9 (216 more species, all available from PokeAPI)
 

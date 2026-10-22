@@ -73,7 +73,7 @@ class CardReading:
     score: float                         # 0..1 match quality
     raw_text: str                        # the token OCR actually produced
     all_text: List[str] = field(default_factory=list)
-    card_found: bool = False
+    card_found: bool = False             # the name was read off a flattened card
     rectified: Optional[Image.Image] = field(repr=False, default=None)
 
     @property
@@ -110,7 +110,13 @@ class _OCR:
             return
         try:
             from rapidocr_onnxruntime import RapidOCR
-            self._engine, self._kind = RapidOCR(), "rapidocr"
+            # The stock detector scales the SHORT side up to 736px. On the thin
+            # strips this module reads (a 600x100 name or number band) that is a
+            # ~7x upscale to ~4400x736, which is slow and ran out of memory on a
+            # busy machine. Capping the long side instead is faster and measured
+            # no worse on names or collector numbers.
+            self._engine = RapidOCR(det_limit_type="max", det_limit_side_len=960)
+            self._kind = "rapidocr"
             return
         except Exception:
             pass
@@ -237,15 +243,28 @@ def _order_corners(pts: np.ndarray) -> np.ndarray:
                      pts[np.argmax(s)], pts[np.argmax(d)]], dtype=np.float32)
 
 
-def find_card(rgb: np.ndarray, min_area_frac: float = 0.10) -> Optional[np.ndarray]:
-    """Corners of the most card-like quadrilateral, or None."""
-    h, w = rgb.shape[:2]
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+def find_card(rgb: np.ndarray, min_area_frac: float = 0.04,
+              work_width: int = 960) -> Optional[np.ndarray]:
+    """Corners of the most card-like quadrilateral, or None.
+
+    Measured on photographed cards at 1080p, outlines found went from 15/30 to
+    26/30 with three changes: a 4% area floor (a card filling 45% of a 16:9
+    frame's height covers only ~8% of its area, so the old 10% rejected cards
+    held at a normal distance), RETR_LIST so a card whose edge merges with desk
+    clutter is still seen inside the merged blob, and finding edges at ~960px,
+    which suppresses fine texture that broke the outline at full resolution.
+    """
+    H, W = rgb.shape[:2]
+    k = min(1.0, work_width / W)
+    img = cv2.resize(rgb, (int(W * k), int(H * k)),
+                     interpolation=cv2.INTER_AREA) if k < 1 else rgb
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     gray = cv2.bilateralFilter(gray, 9, 75, 75)
     edges = cv2.Canny(gray, 40, 140)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
 
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL,
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST,
                                    cv2.CHAIN_APPROX_SIMPLE)
     best, best_area = None, min_area_frac * w * h
     for contour in contours:
@@ -268,7 +287,7 @@ def find_card(rgb: np.ndarray, min_area_frac: float = 0.10) -> Optional[np.ndarr
         if not 0.55 < ratio < 0.88:
             continue
         best, best_area = corners, area
-    return best
+    return None if best is None else best / k
 
 
 def rectify(rgb: np.ndarray, corners: np.ndarray) -> Image.Image:
@@ -278,10 +297,17 @@ def rectify(rgb: np.ndarray, corners: np.ndarray) -> Image.Image:
     if width > height:                       # card photographed on its side
         corners = np.array([corners[3], corners[0], corners[1], corners[2]],
                            dtype=np.float32)
-    dst = np.array([[0, 0], [CARD_W, 0], [CARD_W, CARD_H], [0, CARD_H]],
+    # Keep the card's own resolution instead of a fixed 440x614. The name
+    # survives downsampling, but the collector number is ~1.5% of card height
+    # and is the first thing lost. Small cards are still enlarged to CARD_H.
+    side = max(np.linalg.norm(corners[3] - corners[0]),
+               np.linalg.norm(corners[2] - corners[1]))
+    out_h = int(min(1400, max(CARD_H, side)))
+    out_w = int(round(out_h * CARD_RATIO))
+    dst = np.array([[0, 0], [out_w, 0], [out_w, out_h], [0, out_h]],
                    dtype=np.float32)
     matrix = cv2.getPerspectiveTransform(corners, dst)
-    warped = cv2.warpPerspective(rgb, matrix, (CARD_W, CARD_H))
+    warped = cv2.warpPerspective(rgb, matrix, (out_w, out_h))
     return Image.fromarray(warped)
 
 
@@ -393,7 +419,7 @@ def read_card(image, detect_card: bool = True,
 
     seen_text: List[str] = []
     started = time.perf_counter()
-    for index, (_name, arr) in enumerate(views):
+    for index, (view, arr) in enumerate(views):
         if arr.size == 0 or min(arr.shape[:2]) < 16:
             continue
         # always run the first pass; later ones only while there is time left
@@ -404,10 +430,45 @@ def read_card(image, detect_card: bool = True,
         seen_text.extend(tb.text for tb in boxes)
         label, score, raw = _best_species(boxes, arr.shape[0])
         if label is not None:
+            # Only hand back the flattened card if the name was read off it.
+            # Otherwise the quad was something else - often the artwork window,
+            # which is card-shaped on its side - and read_number would look for
+            # the collector number at the bottom of the artwork.
+            card = rectified if view.startswith("card") else None
             return CardReading(label, min(1.0, score), raw, seen_text,
-                               corners is not None, rectified)
+                               card is not None, card)
 
-    return CardReading(None, 0.0, "", seen_text, corners is not None, rectified)
+    return CardReading(None, 0.0, "", seen_text, False, None)
+
+
+_NUMBER_RE = re.compile(r"(\d{1,3})\s*/\s*(\d{1,3})")
+NUMBER_STRIP = 0.12    # the collector number sits in the bottom band on every layout
+
+
+def parse_number(text: str) -> Optional[Tuple[str, str]]:
+    """'025/198' -> ('25', '198'). None when there is no collector number."""
+    m = _NUMBER_RE.search(text)
+    if not m:
+        return None
+    return m.group(1).lstrip("0") or "0", m.group(2).lstrip("0") or "0"
+
+
+def read_number(image, reading: Optional[CardReading] = None
+                ) -> Optional[Tuple[str, str]]:
+    """Collector number such as ('4', '102'), which pins the exact printing.
+
+    The species alone cannot: there are over a hundred Charizard cards. Reads
+    the bottom band of the flattened card when one was found, else of the frame
+    (if the name was read straight off the frame, the card fills it).
+    """
+    if not OCR.available:
+        return None
+    if reading is not None and reading.rectified is not None:
+        arr = np.asarray(reading.rectified)
+    else:
+        arr = np.asarray(vision.flatten_alpha(vision.to_pil(image)))
+    strip = np.ascontiguousarray(arr[int(arr.shape[0] * (1 - NUMBER_STRIP)):])
+    return parse_number(" ".join(tb.text for tb in OCR.read(strip)))
 
 
 def looks_like_a_card(image) -> bool:

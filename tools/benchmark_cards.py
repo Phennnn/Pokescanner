@@ -87,8 +87,13 @@ def fetch_cards(per_species: int = 2) -> list:
 
 
 def photograph(card: Image.Image, rng: random.Random,
-               sprites=()) -> Image.Image:
-    """Make a clean card scan look like a webcam photo of that card."""
+               sprites=(), frame=(800, 600), fill=(0.45, 0.85)) -> Image.Image:
+    """Make a clean card scan look like a webcam photo of that card.
+
+    The tilt and rotation margins are transparent, so only the card lands on
+    the desk. An earlier version filled them with white, which put every card
+    on a white sheet that card detection then latched onto instead of the card.
+    """
     card = card.convert("RGB")
     cw, ch = card.size
 
@@ -100,8 +105,10 @@ def photograph(card: Image.Image, rng: random.Random,
                       [cw - rng.uniform(0, jitter), rng.uniform(0, jitter)],
                       [cw - rng.uniform(0, jitter), ch - rng.uniform(0, jitter)],
                       [rng.uniform(0, jitter), ch - rng.uniform(0, jitter)]])
-    warped = cv2.warpPerspective(arr, cv2.getPerspectiveTransform(src, dst),
-                                 (cw, ch), borderValue=(255, 255, 255))
+    matrix = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(arr, matrix, (cw, ch), borderValue=(255, 255, 255))
+    alpha = cv2.warpPerspective(np.full((ch, cw), 255, np.uint8), matrix,
+                                (cw, ch), borderValue=0)
 
     # glare: a soft bright band across the foil
     if rng.random() < 0.65:
@@ -115,22 +122,22 @@ def photograph(card: Image.Image, rng: random.Random,
                          + glare[:, :, None] * rng.uniform(40, 130), 0, 255)
         warped = warped.astype(np.uint8)
 
-    card_img = Image.fromarray(warped)
+    card_img = Image.fromarray(warped).convert("RGBA")
+    card_img.putalpha(Image.fromarray(alpha))
 
     # place it on a desk, taking up a realistic share of the frame
-    frame_w, frame_h = 800, 600
+    frame_w, frame_h = frame
     scene = synth.random_background((frame_w, frame_h), rng, sprites)
-    fill = rng.uniform(0.45, 0.85)
-    scale = (frame_h * fill) / ch
+    scale = (frame_h * rng.uniform(*fill)) / ch
     new = (max(8, int(cw * scale)), max(8, int(ch * scale)))
     card_img = card_img.resize(new, Image.LANCZOS)
     if rng.random() < 0.7:
         card_img = card_img.rotate(rng.uniform(-12, 12), Image.BICUBIC,
-                                   expand=True, fillcolor=(255, 255, 255))
+                                   expand=True)
 
     x = rng.randint(0, max(1, frame_w - card_img.width))
     y = rng.randint(0, max(1, frame_h - card_img.height))
-    scene.paste(card_img, (x, y))
+    scene.paste(card_img, (x, y), card_img)
     return synth.camera_effects(scene, rng, strength=0.75)
 
 
@@ -144,6 +151,12 @@ def main() -> int:
                     help="score the raw scans instead of photographing them")
     ap.add_argument("--no-cnn", action="store_true", help="skip the classifier")
     ap.add_argument("--dump", type=int, default=0)
+    ap.add_argument("--fill", default="0.45,0.85",
+                    help="card height as a share of the frame, e.g. 0.8,0.95 held close")
+    ap.add_argument("--numbers", action="store_true",
+                    help="also score the collector number, which pricing needs")
+    ap.add_argument("--frame", default="800x600",
+                    help="camera resolution, e.g. 1280x720 for a typical webcam")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
 
@@ -175,6 +188,7 @@ def main() -> int:
     ocr_ok = ocr_wrong = ocr_none = 0
     cnn_ok = 0
     ocr_time = cnn_time = 0.0
+    num_ok = num_tried = 0
     rows = []
 
     for i, (path, expected) in enumerate(manifest, 1):
@@ -182,7 +196,9 @@ def main() -> int:
             card = Image.open(path)
         except Exception:
             continue
-        image = card if args.clean else photograph(card, rng, sprite_pool)
+        frame = tuple(int(v) for v in args.frame.lower().split("x"))
+        fill = tuple(float(v) for v in args.fill.split(","))
+        image = card if args.clean else photograph(card, rng, sprite_pool, frame, fill)
 
         if args.dump and i <= args.dump:
             out_dir = config.ROOT / "reports" / "card_scenes"
@@ -195,6 +211,13 @@ def main() -> int:
 
         ocr_hit = reading.label is not None and \
             reading.label.split("-")[0] == expected
+        # ids look like "base1-4"; promos ("dpp-DP12") print no "n/total"
+        printed = Path(path).stem.split("__")[-1].split("-", 1)[-1]
+        if args.numbers and ocr_hit and printed.isdigit():
+            num_tried += 1
+            got = cards.read_number(image, reading)
+            num_ok += bool(got and got[0] == printed.lstrip("0"))
+
         if ocr_hit:
             ocr_ok += 1
         elif reading.label is None:
@@ -221,6 +244,9 @@ def main() -> int:
     print(f"\ncard OCR   {ocr_ok}/{n} = {ocr_ok / n:.1%}   "
           f"(wrong {ocr_wrong}, no match {ocr_none})   "
           f"{ocr_time / n:.2f}s per card")
+    if args.numbers:
+        print(f"collector number {num_ok}/{num_tried} = "
+              f"{num_ok / max(1, num_tried):.1%}   (correctly named, non-promo cards)")
     if clf is not None:
         print(f"classifier {cnn_ok}/{n} = {cnn_ok / n:.1%}   "
               f"{cnn_time / n:.2f}s per card")

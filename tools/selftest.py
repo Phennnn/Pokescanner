@@ -18,7 +18,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pokescanner import cards, config, dex, vision  # noqa: E402
+from pokescanner import cards, config, dex, prices, vision  # noqa: E402
 
 CHECKS = []
 
@@ -249,6 +249,49 @@ def artwork_window_is_not_mistaken_for_the_card():
     scene = np.full((600, 800, 3), 60, np.uint8)
     scene[200:200 + 260, 300:300 + 280] = 240      # ratio ~0.93, too square
     assert cards.find_card(scene) is None
+
+
+# -- prices ------------------------------------------------------------------
+@check
+def collector_numbers_parse():
+    cases = {"4/102": ("4", "102"), "025/198": ("25", "198"),
+             "SV 123 / 198": ("123", "198"), "Wizards58/102": ("58", "102"),
+             "HP 120": None, "TG05/TG30": None}
+    for text, expected in cases.items():
+        got = cards.parse_number(text)
+        assert got == expected, f"{text!r} -> {got}, wanted {expected}"
+
+
+@check
+def card_names_match_their_labels():
+    for label, name in [("charizard", "Charizard"), ("charizard", "Dark Charizard"),
+                        ("mr-mime", "Mr. Mime"), ("aegislash-blade", "Aegislash"),
+                        ("nidoran-f", "Nidoran ♀")]:
+        assert prices._names_match(label, name), (label, name)
+    assert not prices._names_match("charizard", "Charmeleon")
+
+
+@check
+def price_summary_keeps_every_variant():
+    card = {"id": "base1-4", "name": "Charizard", "number": "4", "rarity": "Rare Holo",
+            "set": {"name": "Base", "printedTotal": 102, "releaseDate": "1999/01/09"},
+            "tcgplayer": {"updatedAt": "2026/10/15", "prices": {
+                "holofoil": {"market": 954.65, "mid": 587.98},
+                "1stEditionHolofoil": {"market": None, "mid": 12000.0},
+                "reverseHolofoil": {"market": None, "mid": None}}},
+            "cardmarket": {"prices": {"trendPrice": 4184.6}}}
+    out = prices.summarise(card)
+    assert out["number"] == "4/102" and out["year"] == "1999"
+    # market when present, mid as fallback, variants with no price dropped
+    assert out["usd"] == {"holofoil": 954.65, "1stEditionHolofoil": 12000.0}, out["usd"]
+    assert out["eur_trend"] == 4184.6
+
+
+@check
+def no_number_means_no_price():
+    """Without the collector number there is no honest price to give."""
+    res = prices.lookup("charizard", None, None)
+    assert res == {"ok": False, "error": "no_number", "cards": []}, res
 
 
 # -- runner -------------------------------------------------------------------
